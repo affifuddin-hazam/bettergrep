@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- `bettergrep grep` accepts `-n` / `--line-number`, as grep and ripgrep do. Line numbers were already always shown, but the flag was rejected.
+- When the `bettergrep PATTERN` shorthand meets an option it doesn't know, the error names that option. It used to name an earlier, valid one (`bettergrep -g "*.rs" -z fn` reported `-g`) or the pattern (`bettergrep fn -z` reported "unrecognized subcommand 'fn'").
+
 ## [0.1.0] - 2026-10-23
 
 First public release.

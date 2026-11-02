@@ -241,6 +241,9 @@ enum Cmd {
         /// Print only the paths of matching files
         #[arg(short = 'l', long)]
         files_with_matches: bool,
+        /// Accepted for grep and ripgrep habits: line numbers are always shown
+        #[arg(short = 'n', long)]
+        line_number: bool,
         /// Include hidden and system files and folders
         #[arg(long)]
         hidden: bool,
@@ -1115,6 +1118,7 @@ fn run(cli: Cli) -> Result<i32> {
             fixed_strings,
             globs,
             files_with_matches,
+            line_number: _,
             hidden,
             no_ignore,
             index,
@@ -1232,16 +1236,37 @@ fn run(cli: Cli) -> Result<i32> {
 /// `bettergrep PATTERN [PATHS]` is short for `bettergrep grep PATTERN [PATHS]`:
 /// arguments that don't start with a command are tried as a grep before
 /// giving up.  A pattern that is itself a command name needs the long form.
+/// When both fail, the error shown is the one for what was typed: a command's
+/// own error when the arguments name one, the grep error otherwise.
 fn parse_args(args: Vec<std::ffi::OsString>) -> Result<Cli, clap::Error> {
     use clap::error::ErrorKind;
     match Cli::try_parse_from(&args) {
         Err(e) if args.len() > 1 && matches!(e.kind(), ErrorKind::InvalidSubcommand | ErrorKind::UnknownArgument) => {
+            let names_command = names_command(&args);
             let mut grep = args;
             grep.insert(1, "grep".into());
-            Cli::try_parse_from(grep).map_err(|_| e)
+            Cli::try_parse_from(grep).map_err(|g| if names_command { e } else { g })
         }
         parsed => parsed,
     }
+}
+
+/// Whether the first positional argument (skipping options and `--home`'s
+/// value) is a command name or alias.
+fn names_command(args: &[std::ffi::OsString]) -> bool {
+    use clap::CommandFactory;
+    let mut rest = args.iter().skip(1).map(|a| a.to_string_lossy());
+    let first = loop {
+        match rest.next() {
+            Some(a) if a == "--home" => {
+                rest.next();
+            }
+            Some(a) if a.starts_with('-') => {}
+            other => break other,
+        }
+    };
+    let Some(first) = first else { return false };
+    Cli::command().get_subcommands().any(|c| c.get_name() == first || c.get_all_aliases().any(|a| a == first))
 }
 
 /// Entry point shared by `bettergrep.exe` and the windowless `bettergrepw.exe`.
@@ -1293,5 +1318,36 @@ mod tests {
         assert!(matches!(parse(&["find", "invoice"]), Some(Cmd::Find { .. })));
         assert!(matches!(parse(&["grep", "find"]), Some(Cmd::Grep { .. })));
         assert!(parse(&["--bogus-flag"]).is_none());
+    }
+
+    #[test]
+    fn line_number_flag_is_accepted_anywhere() {
+        for args in [
+            &["-n", "fn"][..],
+            &["fn", "-n"],
+            &["-g", "*.rs", "-n", "fn", "src"],
+            &["grep", "-n", "fn"],
+            &["--line-number", "fn"],
+        ] {
+            assert!(matches!(parse(args), Some(Cmd::Grep { .. })), "{args:?}");
+        }
+    }
+
+    fn error(args: &[&str]) -> String {
+        let args: Vec<std::ffi::OsString> =
+            std::iter::once("bettergrep").chain(args.iter().copied()).map(Into::into).collect();
+        parse_args(args).err().expect("should not parse").to_string()
+    }
+
+    #[test]
+    fn shorthand_errors_name_the_bad_argument() {
+        // A grep with a bad option blames that option, not an earlier good one.
+        assert!(error(&["-g", "*.rs", "-z", "fn"]).contains("'-z'"));
+        assert!(error(&["-i", "fn", "-z"]).contains("'-z'"));
+        // A real command keeps its own error.
+        let e = error(&["find", "--bogus"]);
+        assert!(e.contains("'--bogus'") && e.contains("find"), "{e}");
+        let e = error(&["--home", "D:\\x", "find", "--bogus"]);
+        assert!(e.contains("find"), "{e}");
     }
 }
