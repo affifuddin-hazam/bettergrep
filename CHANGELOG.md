@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- `bettergrep grep --timeout` ends the search at the given time (within about 0.2 s) even when a file cannot be read to its end. It used to wait for the files being read at that moment, for as long as they took, and so did `--limit`. The matches found so far are printed, as before. The MCP tool `grep_files` had the same problem.
+- `bettergrep grep` reads files named like Windows devices (`con.py`, `nul.txt`, `aux.h`) when it searches the folder they are in. It opened the device instead of the file, and for `con.*` that meant waiting for keyboard input forever.
 - `bettergrep grep` accepts `-n` / `--line-number`, as grep and ripgrep do. Line numbers were already always shown, but the flag was rejected.
 - When the `bettergrep PATTERN` shorthand meets an option it doesn't know, the error names that option. It used to name an earlier, valid one (`bettergrep -g "*.rs" -z fn` reported `-g`) or the pattern (`bettergrep fn -z` reported "unrecognized subcommand 'fn'").
 

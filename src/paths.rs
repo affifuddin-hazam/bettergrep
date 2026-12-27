@@ -30,6 +30,20 @@ pub fn strip_verbatim(s: &str) -> String {
     }
 }
 
+/// `C:\x` -> `\\?\C:\x`, `\\srv\share` -> `\\?\UNC\srv\share`, for opening exactly
+/// the file an absolute path names.  Without the prefix Windows takes names
+/// such as `con.py` and `nul.txt` for devices, in any folder: reading `con.py`
+/// waits for keyboard input.
+pub fn verbatim(path: &str) -> String {
+    if path.as_bytes().get(1..3) == Some(br":\") {
+        format!(r"\\?\{path}")
+    } else if let Some(share) = path.strip_prefix(r"\\").filter(|rest| !rest.starts_with(['?', '.'])) {
+        format!(r"\\?\UNC\{share}")
+    } else {
+        path.to_string()
+    }
+}
+
 /// Whether `path` may contain an 8.3 short name such as `PROGRA~1`: a `~`
 /// followed by a digit.  (`~$report.docx` and similar names do not count.)
 fn may_be_short(path: &str) -> bool {
@@ -242,6 +256,15 @@ mod tests {
         assert_eq!(norm(r"C:\PROGRA~1"), long);
         assert_eq!(norm(r"C:\PROGRA~1\no-such-folder\file.txt"), format!(r"{long}\no-such-folder\file.txt"));
         assert_eq!(norm(r"C:\docs\~$report.docx"), r"C:\docs\~$report.docx");
+    }
+
+    #[test]
+    fn verbatim_paths() {
+        assert_eq!(verbatim(r"C:\x\con.py"), r"\\?\C:\x\con.py");
+        assert_eq!(verbatim(r"\\srv\share\nul.txt"), r"\\?\UNC\srv\share\nul.txt");
+        for unchanged in [r"\\?\C:\x", r"\\.\con", "x.txt"] {
+            assert_eq!(verbatim(unchanged), unchanged);
+        }
     }
 
     #[test]

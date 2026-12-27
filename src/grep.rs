@@ -5,13 +5,15 @@
 //! file list from the drive index instead, which skips walking millions of
 //! folders.  Either way, worker threads search the files as they are listed.
 
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, SendTimeoutError, Sender, bounded};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use grep_matcher::LineTerminator;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
@@ -24,6 +26,12 @@ use crate::drive::{self, DriveIndex};
 
 /// Longest line returned; longer ones (minified code, logs) are cut.
 const MAX_LINE: usize = 400;
+
+/// Longest wait before looking at the clock, the progress line or a stop again.
+const TICK: Duration = Duration::from_millis(200);
+
+/// How long a search that ran out of time waits for matches already found.
+const STOP_GRACE: Duration = Duration::from_millis(200);
 
 /// File types never worth reading for text, skipped unless globs or `binary`
 /// say otherwise.  Binary files are also detected by content.
@@ -85,6 +93,7 @@ pub struct GrepReport {
     pub complete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stopped_by: Option<&'static str>,
+    /// Empty when the time ran out before the paths could be looked at.
     pub sources: Vec<GrepSource>,
     pub millis: f64,
 }
@@ -197,6 +206,21 @@ pub fn grep(cfg: &Config, opts: &GrepOptions, on_match: impl FnMut(&GrepMatch)) 
 pub fn grep_with_progress(
     cfg: &Config,
     opts: &GrepOptions,
+    on_match: impl FnMut(&GrepMatch),
+    on_progress: impl FnMut(&GrepProgress),
+) -> Result<GrepReport> {
+    grep_opening(cfg, opts, |path| File::open(crate::paths::verbatim(path)), on_match, on_progress)
+}
+
+/// [`grep_with_progress`] with the function that opens each file.
+///
+/// The threads own what they use and are only waited for when the search runs
+/// to its end.  One can be stuck in a read that Windows never completes, and a
+/// search that has reached its timeout or limit must return without it.
+fn grep_opening<R: Read>(
+    cfg: &Config,
+    opts: &GrepOptions,
+    open: impl Fn(&str) -> io::Result<R> + Clone + Send + 'static,
     mut on_match: impl FnMut(&GrepMatch),
     mut on_progress: impl FnMut(&GrepProgress),
 ) -> Result<GrepReport> {
@@ -208,77 +232,90 @@ pub fn grep_with_progress(
         .build(&opts.pattern)
         .map_err(|e| anyhow!("bad pattern: {e}"))?;
     let filter = NameFilter::new(opts)?;
-    let mut sources = Vec::new();
-    let plans = plan(cfg, opts, &mut sources);
-    if plans.is_empty() {
+    if opts.paths.is_empty() {
         return Err(anyhow!("nothing to search"));
     }
 
     let stop = Arc::new(AtomicBool::new(false));
-    let searched = AtomicUsize::new(0);
+    let searched = Arc::new(AtomicUsize::new(0));
+    let sources = Arc::new(Mutex::new(Vec::new()));
     let (path_tx, path_rx) = bounded::<String>(4096);
     let (hit_tx, hit_rx) = bounded::<GrepMatch>(1024);
     let deadline = opts.timeout.map(|t| started + t);
     let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 16);
 
+    let mut threads = Vec::new();
+    // Producer: list files into the path channel.
+    threads.push({
+        let (cfg, opts, stop, sources) = (cfg.clone(), opts.clone(), stop.clone(), sources.clone());
+        std::thread::spawn(move || {
+            let mut planned = Vec::new();
+            let plans = plan(&cfg, &opts, &mut planned);
+            *sources.lock().unwrap() = planned;
+            for p in &plans {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                list(p, &opts, &filter, &stop, &path_tx);
+            }
+        })
+    });
+    // Workers: search each listed file.
+    for _ in 0..workers {
+        let (rx, tx, matcher, open) = (path_rx.clone(), hit_tx.clone(), matcher.clone(), open.clone());
+        let (stop, searched, files_only) = (stop.clone(), searched.clone(), opts.files_only);
+        threads.push(std::thread::spawn(move || search_files(rx, tx, &matcher, &stop, &searched, files_only, open)));
+    }
+    drop(path_rx);
+    drop(hit_tx);
+
+    // Collect on this thread.
     let mut matches = Vec::new();
     let mut files_matched = 0;
     let mut last_path = String::new();
     let mut stopped_by = None;
-    std::thread::scope(|s| {
-        // Producers: list files into the path channel.
-        let producer = {
-            let (stop, filter, plans) = (&stop, &filter, &plans);
-            s.spawn(move || {
-                for p in plans {
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    list(p, opts, filter, stop, &path_tx);
-                }
-            })
-        };
-        // Workers: search each listed file.
-        for _ in 0..workers {
-            let (rx, tx, matcher, stop, searched) =
-                (path_rx.clone(), hit_tx.clone(), matcher.clone(), &stop, &searched);
-            s.spawn(move || search_files(rx, tx, &matcher, stop, searched, opts.files_only));
-        }
-        drop(path_rx);
-        drop(hit_tx);
-        // Collect on this thread.
-        loop {
-            let wait = deadline.map_or(Duration::from_millis(200), |d| d.saturating_duration_since(Instant::now()));
-            match hit_rx.recv_timeout(wait.min(Duration::from_millis(200))) {
-                // Workers may still be finishing a file after the limit is reached.
-                Ok(_) if stopped_by == Some("limit") => {}
-                Ok(m) => {
-                    if m.path != last_path {
-                        files_matched += 1;
-                        last_path.clone_from(&m.path);
-                    }
-                    on_match(&m);
-                    matches.push(m);
-                    if opts.limit > 0 && matches.len() >= opts.limit && stopped_by.is_none() {
-                        stopped_by = Some("limit");
-                        stop.store(true, Ordering::Relaxed);
-                    }
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
+    // The deadline, then the end of the grace period after it.
+    let mut until = deadline;
+    loop {
+        let left = until.map_or(TICK, |u| u.saturating_duration_since(Instant::now()));
+        if left.is_zero() {
+            if stopped_by.is_some() {
+                break;
             }
-            if deadline.is_some_and(|d| Instant::now() >= d) && stopped_by.is_none() {
-                stopped_by = Some("timeout");
-                stop.store(true, Ordering::Relaxed);
-            }
-            on_progress(&GrepProgress {
-                files_searched: searched.load(Ordering::Relaxed),
-                matches: matches.len(),
-                elapsed: started.elapsed(),
-            });
+            stopped_by = Some("timeout");
+            stop.store(true, Ordering::Relaxed);
+            until = Some(Instant::now() + STOP_GRACE);
+            continue;
         }
-        let _ = producer.join();
-    });
+        match hit_rx.recv_timeout(left.min(TICK)) {
+            Ok(m) => {
+                if m.path != last_path {
+                    files_matched += 1;
+                    last_path.clone_from(&m.path);
+                }
+                on_match(&m);
+                matches.push(m);
+                if opts.limit > 0 && matches.len() >= opts.limit {
+                    stopped_by.get_or_insert("limit");
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        on_progress(&GrepProgress {
+            files_searched: searched.load(Ordering::Relaxed),
+            matches: matches.len(),
+            elapsed: started.elapsed(),
+        });
+    }
+    stop.store(true, Ordering::Relaxed);
+    if stopped_by.is_none() {
+        for t in threads {
+            t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        }
+    }
+    let sources = std::mem::take(&mut *sources.lock().unwrap());
     // The loop can end before reporting the last files searched; report the totals.
     on_progress(&GrepProgress {
         files_searched: searched.load(Ordering::Relaxed),
@@ -303,15 +340,28 @@ pub fn grep_with_progress(
     })
 }
 
+/// Queue a file for the workers; false once the search has stopped.  A worker
+/// stuck in a read keeps the queue open without emptying it, so waiting for
+/// room must notice the stop too.
+fn queue(mut path: String, stop: &AtomicBool, tx: &Sender<String>) -> bool {
+    while !stop.load(Ordering::Relaxed) {
+        match tx.send_timeout(path, TICK) {
+            Ok(()) => return true,
+            Err(SendTimeoutError::Timeout(unsent)) => path = unsent,
+            Err(SendTimeoutError::Disconnected(_)) => return false,
+        }
+    }
+    false
+}
+
 /// Send the files of one planned path to the workers.
 fn list(plan: &Plan, opts: &GrepOptions, filter: &NameFilter, stop: &AtomicBool, tx: &Sender<String>) {
-    let send = |path: String| !stop.load(Ordering::Relaxed) && tx.send(path).is_ok();
     match plan {
         Plan::File(path) => {
-            send(path.clone());
+            queue(path.clone(), stop, tx);
         }
         Plan::Index(index, dir) => {
-            index.for_each_file_under(dir, opts.hidden, |name| filter.keep(name), send);
+            index.for_each_file_under(dir, opts.hidden, |name| filter.keep(name), |path| queue(path, stop, tx));
         }
         Plan::Walk(dir) => {
             let walker = WalkBuilder::new(dir)
@@ -323,7 +373,6 @@ fn list(plan: &Plan, opts: &GrepOptions, filter: &NameFilter, stop: &AtomicBool,
                 .parents(!opts.no_ignore)
                 .build_parallel();
             walker.run(|| {
-                let tx = tx.clone();
                 Box::new(move |entry| {
                     if stop.load(Ordering::Relaxed) {
                         return WalkState::Quit;
@@ -331,7 +380,7 @@ fn list(plan: &Plan, opts: &GrepOptions, filter: &NameFilter, stop: &AtomicBool,
                     let Ok(entry) = entry else { return WalkState::Continue };
                     if entry.file_type().is_some_and(|t| t.is_file())
                         && filter.keep_path(entry.path())
-                        && tx.send(entry.path().to_string_lossy().into_owned()).is_err()
+                        && !queue(entry.path().to_string_lossy().into_owned(), stop, tx)
                     {
                         return WalkState::Quit;
                     }
@@ -342,13 +391,30 @@ fn list(plan: &Plan, opts: &GrepOptions, filter: &NameFilter, stop: &AtomicBool,
     }
 }
 
-fn search_files(
+/// Reads from `inner` until the search is told to stop, so a large file does
+/// not have to be read to its end first.
+struct UntilStopped<'a, R> {
+    inner: R,
+    stop: &'a AtomicBool,
+}
+
+impl<R: Read> Read for UntilStopped<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(io::Error::other("search stopped"));
+        }
+        self.inner.read(buf)
+    }
+}
+
+fn search_files<R: Read>(
     rx: Receiver<String>,
     tx: Sender<GrepMatch>,
     matcher: &RegexMatcher,
     stop: &AtomicBool,
     searched: &AtomicUsize,
     files_only: bool,
+    open: impl Fn(&str) -> io::Result<R>,
 ) {
     let mut searcher: Searcher = SearcherBuilder::new()
         .binary_detection(BinaryDetection::quit(0))
@@ -360,9 +426,10 @@ fn search_files(
             break;
         }
         searched.fetch_add(1, Ordering::Relaxed);
-        let _ = searcher.search_path(
+        let Ok(file) = open(&path) else { continue };
+        let _ = searcher.search_reader(
             matcher,
-            &path,
+            UntilStopped { inner: file, stop },
             Lossy(|line, text| {
                 let text = text.trim_end_matches(['\r', '\n']);
                 let cut = text.char_indices().nth(MAX_LINE).map_or(text.len(), |(i, _)| i);
@@ -446,6 +513,89 @@ mod tests {
         assert!(found(&grep(&cfg, &opts("world", dir.path()), |_| {}).unwrap()).is_empty());
         let all = GrepOptions { no_ignore: true, ..opts("world", dir.path()) };
         assert_eq!(found(&grep(&cfg, &all, |_| {}).unwrap()), [("notes.txt".into(), 1)]);
+    }
+
+    /// A file with one matching line, followed by whatever `then` does when read.
+    struct Fake<F>(&'static [u8], F);
+
+    impl<F: FnMut(&mut [u8]) -> io::Result<usize>> Read for Fake<F> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() { (self.1)(buf) } else { self.0.read(buf) }
+        }
+    }
+
+    /// Search a folder in which reading `notes.txt` never returns, as with a
+    /// device or a dead network share.
+    fn grep_with_stuck_file(opts: &GrepOptions) -> GrepReport {
+        // Dropped at the end of the search, which lets the stuck thread go.
+        let (_release, stuck) = bounded::<()>(0);
+        let open = move |path: &str| {
+            let (stuck, sticks) = (stuck.clone(), path.ends_with("notes.txt"));
+            Ok(Fake(b"hello\n", move |_: &mut [u8]| {
+                if sticks {
+                    let _ = stuck.recv();
+                }
+                Ok(0)
+            }))
+        };
+        grep_opening(&Config::default(), opts, open, |_| {}, |_| {}).unwrap()
+    }
+
+    #[test]
+    fn timeout_ends_a_search_stuck_in_a_read() {
+        let dir = tree();
+        let o = GrepOptions { timeout: Some(Duration::from_millis(500)), ..opts("hello", dir.path()) };
+        let r = grep_with_stuck_file(&o);
+        assert_eq!((r.complete, r.stopped_by), (false, Some("timeout")));
+        assert!((500.0..5000.0).contains(&r.millis), "took {} ms", r.millis);
+        let names: Vec<String> = found(&r).into_iter().map(|(name, _)| name).collect();
+        assert!(names.contains(&"main.rs".to_string()), "matches found before the timeout are kept: {names:?}");
+        assert_eq!(r.sources.len(), 1);
+    }
+
+    #[test]
+    fn limit_ends_a_search_stuck_in_a_read() {
+        let dir = tree();
+        // The timeout only keeps a failure from hanging the test.
+        let o = GrepOptions { limit: 1, timeout: Some(Duration::from_secs(20)), ..opts("hello", dir.path()) };
+        let r = grep_with_stuck_file(&o);
+        assert_eq!((r.matches.len(), r.stopped_by), (1, Some("limit")));
+    }
+
+    #[test]
+    fn timeout_stops_reading_an_endless_file() {
+        let dir = tree();
+        let (closed_tx, closed) = bounded::<()>(0);
+        let open = move |_: &str| {
+            let still_open = closed_tx.clone();
+            Ok(Fake(b"hello\n", move |buf: &mut [u8]| {
+                let _ = &still_open;
+                buf.fill(b'\n');
+                Ok(buf.len())
+            }))
+        };
+        let o = GrepOptions { timeout: Some(Duration::from_millis(300)), ..opts("hello", dir.path()) };
+        let r = grep_opening(&Config::default(), &o, open, |_| {}, |_| {}).unwrap();
+        assert_eq!(r.stopped_by, Some("timeout"));
+        assert!(r.millis < 5000.0, "took {} ms", r.millis);
+        // Every reader is dropped soon after, so no thread goes on reading.
+        assert_eq!(closed.recv_timeout(Duration::from_secs(10)), Err(RecvTimeoutError::Disconnected));
+    }
+
+    #[test]
+    fn files_named_like_devices_are_searched() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["con.py", "nul.txt", "plain.txt"] {
+            let path = dir.path().join(name).to_string_lossy().into_owned();
+            std::fs::write(crate::paths::verbatim(&path), "hello\n").unwrap();
+        }
+        // Without the timeout a failure would wait for the keyboard.
+        let o = GrepOptions { timeout: Some(Duration::from_secs(20)), ..opts("hello", dir.path()) };
+        let r = grep(&Config::default(), &o, |_| {}).unwrap();
+        assert_eq!(found(&r), [("con.py".into(), 1), ("nul.txt".into(), 1), ("plain.txt".into(), 1)]);
+        assert!(r.complete);
+        assert!(r.matches.iter().all(|m| !m.path.starts_with(r"\\?\")), "paths are shown as usual");
+        dir.close().expect("the folder and its files can be removed");
     }
 
     #[test]
