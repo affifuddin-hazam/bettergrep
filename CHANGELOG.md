@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+
+- The first `bettergrep find` after a restart, when the drive indexes are still on the disk, reads them in one pass instead of from many places at once. On a hard disk that is several times faster. Searches of indexes already in memory take as long as before.
+
 ### Fixed
 
 - `bettergrep grep --timeout` ends the search at the given time (within about 0.2 s) even when a file cannot be read to its end. It used to wait for the files being read at that moment, for as long as they took, and so did `--limit`. The matches found so far are printed, as before. The MCP tool `grep_files` had the same problem.

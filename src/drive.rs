@@ -60,6 +60,11 @@ const SAVE_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// How often to write the in-memory changes to the side file, which keeps the
 /// saved index current for readers without administrator rights (CLI, MCP).
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(300);
+/// Pages of a snapshot touched to see whether it is in memory, evenly spread.
+const READ_AHEAD_PROBES: usize = 64;
+/// A page that takes this long to touch came from a hard disk: one in memory
+/// takes a few microseconds, one on an SSD about a hundred.
+const SLOW_PAGE: Duration = Duration::from_micros(500);
 
 #[cfg(target_endian = "big")]
 compile_error!("drive snapshots are read in place and assume a little-endian CPU");
@@ -505,6 +510,25 @@ impl Base {
         match self {
             Base::Owned { names, .. } => names,
             Base::Mapped { map, layout, .. } => &map[HEADER_LEN..HEADER_LEN + layout.names],
+        }
+    }
+
+    /// Bring what a search reads (names and entries, not the record table) into
+    /// memory in one pass over the file, if it is still on a slow disk.  Search
+    /// threads that fault it in from many places at once keep a hard disk
+    /// seeking, which takes several times as long.
+    fn read_ahead(&self) {
+        let Base::Mapped { map, path, layout } = self else { return };
+        let used = &map[..layout.records_at];
+        let slow = (0..READ_AHEAD_PROBES).any(|i| {
+            let started = Instant::now();
+            std::hint::black_box(used[used.len() / READ_AHEAD_PROBES * i]);
+            started.elapsed() >= SLOW_PAGE
+        });
+        if slow && let Ok(file) = File::open(path) {
+            let mut file = file.take(used.len() as u64);
+            let mut buf = vec![0; 1 << 20];
+            while file.read(&mut buf).is_ok_and(|n| n > 0) {}
         }
     }
 
@@ -1420,6 +1444,7 @@ pub fn search_kind(
     let mut total = 0;
     let mut matches: Vec<Match> = Vec::new();
     for (d, index) in indexes.iter().enumerate() {
+        index.base.read_ahead();
         let entries = index.base.entries();
         let chunk = entries.len().div_ceil(threads).max(1);
         let parts: Vec<(usize, Vec<Match>)> = std::thread::scope(|s| {
