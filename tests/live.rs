@@ -255,6 +255,12 @@ fn mcp_in_process_and_over_stdio() {
     let no_drives = rpc("tools/call", json!({"name": "find_anywhere", "arguments": {"query": "thesis"}}));
     assert_eq!(no_drives["result"]["isError"], true, "full-drive mode is off in the test config");
     assert!(no_drives["result"]["content"][0]["text"].as_str().unwrap().contains("bettergrep drives add"));
+    // A name Windows takes for a device, given as the path itself.
+    let con = format!(r"{}\con.py", env.p("School"));
+    std::fs::write(bettergrep::paths::verbatim(&con), "import sys\n").unwrap();
+    let arguments = json!({"pattern": "import", "path": con});
+    let named = rpc("tools/call", json!({"name": "grep_files", "arguments": arguments}));
+    assert_eq!(named["result"]["structuredContent"]["matches"][0]["path"], con);
     assert_eq!(rpc("tools/call", json!({"name": "nope"}))["error"]["code"], -32602);
     assert_eq!(rpc("no/such", json!({}))["error"]["code"], -32601);
     let read_only = Server::new(env.cfg.clone(), true).unwrap();

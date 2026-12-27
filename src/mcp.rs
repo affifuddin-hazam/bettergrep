@@ -239,11 +239,16 @@ fn expand_env(s: &str) -> String {
 
 /// A path argument from a client: `~` and `%VAR%` expanded, then normalised.
 fn path_arg(value: &str) -> String {
+    norm(expand_arg(value))
+}
+
+/// `~` and `%VAR%` expanded, for callers that normalise the path themselves.
+fn expand_arg(value: &str) -> String {
     let value = match value.strip_prefix('~') {
         Some(rest) => format!("{}{rest}", std::env::var("USERPROFILE").unwrap_or_default()),
         None => value.to_string(),
     };
-    norm(expand_env(&value))
+    expand_env(&value)
 }
 
 /// Search every file on the drives in full-drive mode.  With administrator
@@ -337,7 +342,7 @@ impl Server {
             )?,
             "grep_files" => {
                 let paths = match get("path") {
-                    Some(p) => vec![path_arg(p)],
+                    Some(p) => vec![expand_arg(p)],
                     None if self.cfg.drives.is_empty() => {
                         return Err(anyhow!("give a path: no drives are in full-drive mode"));
                     }

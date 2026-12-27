@@ -44,6 +44,17 @@ pub fn verbatim(path: &str) -> String {
     }
 }
 
+/// [`norm`] for a path to search, which keeps the path of an existing file that
+/// Windows would take for a device: `norm` makes `C:\x\con.py` into `\\.\con`.
+pub fn norm_search(path: &str) -> String {
+    let normed = norm(path);
+    let given = Path::new(path);
+    let (true, Some(name)) = (normed.starts_with(r"\\.\"), given.file_name()) else { return normed };
+    let dir = given.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let file = format!(r"{}\{}", norm(dir).trim_end_matches('\\'), name.to_string_lossy());
+    if Path::new(&verbatim(&file)).is_file() { file } else { normed }
+}
+
 /// Whether `path` may contain an 8.3 short name such as `PROGRA~1`: a `~`
 /// followed by a digit.  (`~$report.docx` and similar names do not count.)
 fn may_be_short(path: &str) -> bool {

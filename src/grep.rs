@@ -148,8 +148,8 @@ impl NameFilter {
 fn plan(cfg: &Config, opts: &GrepOptions, sources: &mut Vec<GrepSource>) -> Vec<Plan> {
     let mut plans = Vec::new();
     for raw in &opts.paths {
-        let path = crate::paths::norm(raw);
-        if Path::new(&path).is_file() {
+        let path = crate::paths::norm_search(raw);
+        if Path::new(&crate::paths::verbatim(&path)).is_file() {
             sources.push(GrepSource { path: path.clone(), listed_by: "file", note: None });
             plans.push(Plan::File(path));
             continue;
@@ -595,6 +595,15 @@ mod tests {
         assert_eq!(found(&r), [("con.py".into(), 1), ("nul.txt".into(), 1), ("plain.txt".into(), 1)]);
         assert!(r.complete);
         assert!(r.matches.iter().all(|m| !m.path.starts_with(r"\\?\")), "paths are shown as usual");
+        // The same files named one by one.
+        for m in &r.matches {
+            let named = GrepOptions { paths: vec![m.path.clone()], ..o.clone() };
+            let r = grep(&Config::default(), &named, |_| {}).unwrap();
+            assert_eq!((r.matches.len(), r.sources[0].listed_by), (1, "file"), "{}", m.path);
+            assert_eq!(r.matches[0].path, m.path);
+        }
+        let device = GrepOptions { paths: vec!["nul".into()], ..o.clone() };
+        assert_eq!(grep(&Config::default(), &device, |_| {}).unwrap().files_searched, 0, "a real device is not read");
         dir.close().expect("the folder and its files can be removed");
     }
 
